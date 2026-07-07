@@ -1,209 +1,50 @@
-# Stock Signal Agent — Claude Code Instructions
+# CLAUDE.md
 
-## Төслийн тухай
-**Нэр:** Stock Signal Agent  
-**Зориулалт:** Өдөр бүр хувьцааны дохио шинжилж Telegram-д Монголоор илгээх AI Agent  
-**Stack:** Python 3.11 · LangGraph · Claude API · yfinance · Telegram Bot API · APScheduler  
-**Deploy:** Render.com  
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
----
+## Project Overview
 
-## Архитектур — LangGraph Multi-Agent
+Stock Signal Agent — a LangGraph-based AI agent that analyzes US and Japanese stocks daily and sends a report **in Mongolian** to Telegram. Deployed on Render.com as a FastAPI web service with an in-process APScheduler cron job.
 
-```
-┌─────────────────────────────────────────────┐
-│           LangGraph StateGraph               │
-│                                              │
-│  [market_fetcher] → [analyst] → [reporter]  │
-│                                              │
-│  Telegram Cron (APScheduler 08:00 JST)      │
-└─────────────────────────────────────────────┘
+## Commands
+
+```bash
+pip install -r requirements.txt          # install dependencies
+uvicorn main:app --reload                # run locally (loads .env via python-dotenv)
+curl localhost:8000/run                  # trigger the full pipeline manually
+curl localhost:8000/health               # health check
 ```
 
-### Агентууд (Nodes)
-1. **market_fetcher** — yfinance-аас өгөгдөл татах (US + JP хувьцаа)
-2. **analyst** — Claude Sonnet-аар техникийн шинжилгээ хийх
-3. **reporter** — Монголоор тайлан бэлдэж Telegram-д илгээх
+There is no test suite or linter configured.
 
-### State (TypedDict)
-```python
-class AgentState(TypedDict):
-    tickers: list[str]
-    market_data: dict
-    analysis: str
-    report: str
-    sent: bool
-```
+Required environment variables (see `.env.example`): `ANTHROPIC_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`. Copy `.env.example` to `.env` for local runs — `send_message()` raises if the Telegram variables are unset, so the pipeline fails at the reporter step without them.
 
----
+## Architecture
 
-## Файлын бүтэц
+A three-node LangGraph `StateGraph` pipeline, executed linearly:
 
 ```
-stock-signal-agent/
-├── main.py              # FastAPI app + health endpoint
-├── agent/
-│   ├── __init__.py
-│   ├── graph.py         # LangGraph StateGraph тодорхойлолт
-│   ├── nodes.py         # market_fetcher, analyst, reporter nodes
-│   └── state.py         # AgentState TypedDict
-├── services/
-│   ├── market.py        # yfinance wrapper
-│   └── telegram.py      # Telegram Bot API
-├── scheduler.py         # APScheduler — өдөр бүр 08:00 JST
-├── requirements.txt
-├── .env.example
-├── .gitignore
-├── Procfile             # Render deploy
-└── README.md
+market_fetcher → analyst → reporter → END
 ```
 
----
+- **`agent/state.py`** — `AgentState` TypedDict shared by all nodes: `tickers`, `market_data`, `analysis`, `report`, `sent`. Nodes return `{**state, ...updates}`.
+- **`agent/nodes.py`** — the three node functions:
+  - `market_fetcher`: fetches 30-day history + current price via `services/market.py` (yfinance). Per-ticker failures are stored as `{"error": ...}` in `market_data` rather than raised — downstream nodes must handle this shape.
+  - `analyst`: calls the Anthropic API directly (`anthropic.Anthropic()`, model `claude-sonnet-4-6`) with a Mongolian-language prompt asking for 3 picks, catalysts, risks, and watch levels.
+  - `reporter`: formats a Markdown report (Mongolian headers, per-ticker price lines) and sends it via `services/telegram.py`, which POSTs to the Telegram Bot API with `httpx` (not the `python-telegram-bot` library, despite it being in requirements).
+- **`agent/graph.py`** — `build_graph()` wires the nodes and compiles the graph. The graph is rebuilt on each invocation.
+- **`scheduler.py`** — module-level `BackgroundScheduler` (Asia/Tokyo) that runs the pipeline weekdays at 08:00 JST.
+- **`main.py`** — FastAPI app; starts/stops the scheduler via the lifespan context manager, exposes `/health` and `/run`. `load_dotenv()` is called before importing `scheduler`/`agent` so env vars are available at import time — preserve this import order.
 
-## Хийх зүйлс — дараалал
+Default tickers (`["NVDA", "AAPL", "MSFT", "7203.T", "9984.T"]`) are duplicated in `main.py`, `scheduler.py`, and as the fallback in `market_fetcher` — update all three if changing them.
 
-### 1. Үндсэн бүтэц үүсгэх
-- Дээрх файлуудыг бүгдийг үүсгэ
-- `requirements.txt` бэлдэ
+## Conventions
 
-### 2. LangGraph graph.py
-```python
-from langgraph.graph import StateGraph, END
-from agent.state import AgentState
-from agent.nodes import market_fetcher, analyst, reporter
+- **All user-facing text is in Mongolian** — Claude prompts, Telegram reports, and error messages. Keep the financial-advice disclaimer (⚠️ Энэ нь мэдээлэл бөгөөд санхүүгийн зөвлөгөө биш) in the analyst prompt.
+- Use LangGraph directly — do not introduce LangChain framework abstractions (chains, agents, etc.).
+- Anthropic model: `claude-sonnet-4-6`.
+- Telegram messages use `parse_mode: "Markdown"` — escape or avoid characters that break Telegram Markdown when changing report formatting.
 
-def build_graph():
-    graph = StateGraph(AgentState)
-    graph.add_node("market_fetcher", market_fetcher)
-    graph.add_node("analyst", analyst)
-    graph.add_node("reporter", reporter)
-    graph.set_entry_point("market_fetcher")
-    graph.add_edge("market_fetcher", "analyst")
-    graph.add_edge("analyst", "reporter")
-    graph.add_edge("reporter", END)
-    return graph.compile()
-```
+## Deployment
 
-### 3. market_fetcher node
-- `yfinance` ашиглан тикер жагсаалт татах
-- Default tickers: `["NVDA", "AAPL", "MSFT", "7203.T", "9984.T"]`
-- 1 сарын өгөгдөл + өнөөдрийн үнэ
-
-### 4. analyst node
-- Claude `claude-sonnet-4-6` ашиглах
-- Монголоор шинжилгээ хийх
-- Prompt:
-```
-Та хувьцааны мэргэжилтэн. Доорх өгөгдлийг шинжилж:
-- Өсөх боломжтой 3 хувьцаа сонго
-- Яагаад сонирхолтой вэ (катализатор)
-- Анхаарах эрсдэл
-- Watch level (ажиглах үнийн түвшин)
-Монголоор бич. Мэргэжлийн, товч байх.
-⚠️ Энэ нь мэдээлэл бөгөөд санхүүгийн зөвлөгөө биш.
-```
-
-### 5. reporter node
-- Telegram Bot API-аар илгээх
-- `TELEGRAM_BOT_TOKEN` болон `TELEGRAM_CHAT_ID` env-аас авах
-- Markdown format ашиглах
-
-### 6. scheduler.py
-```python
-from apscheduler.schedulers.background import BackgroundScheduler
-import pytz
-
-scheduler = BackgroundScheduler(timezone=pytz.timezone("Asia/Tokyo"))
-scheduler.add_job(run_agent, "cron", hour=8, minute=0, 
-                  day_of_week="mon-fri")
-```
-
-### 7. main.py
-```python
-from fastapi import FastAPI
-from scheduler import scheduler
-from agent.graph import build_graph
-
-app = FastAPI()
-
-@app.on_event("startup")
-async def startup():
-    scheduler.start()
-
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-@app.get("/run")
-async def run_now():
-    graph = build_graph()
-    result = graph.invoke({"tickers": ["NVDA", "AAPL", "MSFT", "7203.T", "9984.T"]})
-    return {"status": "sent", "report": result["report"]}
-```
-
----
-
-## Requirements.txt
-
-```
-fastapi==0.115.0
-uvicorn==0.30.0
-langgraph==0.2.0
-langchain-anthropic==0.2.0
-anthropic==0.40.0
-yfinance==0.2.40
-python-telegram-bot==21.0
-apscheduler==3.10.4
-pytz==2024.1
-python-dotenv==1.0.0
-```
-
----
-
-## Environment Variables (.env.example)
-
-```
-ANTHROPIC_API_KEY=sk-ant-...
-TELEGRAM_BOT_TOKEN=...
-TELEGRAM_CHAT_ID=...
-```
-
----
-
-## Procfile (Render deploy)
-
-```
-web: uvicorn main:app --host 0.0.0.0 --port $PORT
-```
-
----
-
-## .gitignore
-
-```
-.env
-__pycache__/
-*.pyc
-.DS_Store
-venv/
-```
-
----
-
-## Хориглох зүйлс
-- `.env` файлыг GitHub-д push хийхгүй
-- API key-г кодонд шууд бичихгүй
-- LangChain framework ашиглахгүй — LangGraph шууд ашиглах
-
----
-
-## Deploy — Render.com
-1. GitHub-д push хийх
-2. Render → New Web Service → repo холбох
-3. Build: `pip install -r requirements.txt`
-4. Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-5. Environment variables нэмэх
-
-## GitHub
-Repo нэр: `stock-signal-agent`
-Profile: github.com/shonhoonot
+Render.com web service. `Procfile`: `web: uvicorn main:app --host 0.0.0.0 --port $PORT`. Build command: `pip install -r requirements.txt`. Environment variables are set in the Render dashboard, never committed.
